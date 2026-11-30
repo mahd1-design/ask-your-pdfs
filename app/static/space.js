@@ -16,7 +16,9 @@
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   // ---- Tuning ----
-  const DRIFT_SPEED = 9;       // px/s of the gentle shared drift (slow motion)
+  const DRIFT_SPEED = 7;       // px/s of the gentle shared drift (slow motion)
+  const DRIFT_X = 0.94;        // fixed drift direction (unit vector): slightly down-right
+  const DRIFT_Y = 0.34;
   const FOLLOW = 0.45;         // share of the mouse's speed passed to the nearest stars
   const NEAR_BOOST = 1.2;      // extra push for stars close to the cursor
   const NEAR_RADIUS = 240;     // px
@@ -35,16 +37,12 @@
     const count = Math.round(Math.min(1600, (width * height) / 1300));
     stars = Array.from({ length: count }, () => {
       const z = 0.15 + Math.random() ** 1.8 * 0.85;  // depth: 1 = nearest
-      const a = Math.random() * Math.PI * 2;
-      const own = 2 + Math.random() * 6;              // each star's own tiny drift
       return {
         x: Math.random() * width,
         y: Math.random() * height,
         z,
         r: 0.3 + z ** 2.2 * 1.7,
         alpha: 0.2 + z * 0.8,
-        ox: Math.cos(a) * own,
-        oy: Math.sin(a) * own,
         vx: 0,
         vy: 0,
         phase: Math.random() * Math.PI * 2,
@@ -74,10 +72,9 @@
     mouse.vy += (rawVy - mouse.vy) * mk;
     const mouseSpeed = Math.hypot(mouse.vx, mouse.vy);
 
-    // Shared drift direction turns very slowly over time.
-    const driftAngle = time * 0.015 + 0.6;
-    const dx = Math.cos(driftAngle) * DRIFT_SPEED * energy;
-    const dy = Math.sin(driftAngle) * DRIFT_SPEED * 0.5 * energy;
+    // One fixed, gentle drift direction (no rotation): slowly down-right.
+    const dx = DRIFT_X * DRIFT_SPEED * energy;
+    const dy = DRIFT_Y * DRIFT_SPEED * energy;
 
     // Quick to follow while the mouse moves, slow to settle when it stops.
     const rate = SETTLE + (CATCH_UP - SETTLE) * Math.min(1, mouseSpeed / 250);
@@ -89,8 +86,9 @@
       const near = 1 + NEAR_BOOST * Math.exp(-(mx * mx + my * my) / TWO_R2);
       const follow = FOLLOW * s.z * near;
 
-      const tx = (dx + s.ox) * s.z + mouse.vx * follow;
-      const ty = (dy + s.oy) * s.z + mouse.vy * follow;
+      // Everyone drifts the same way (scaled by depth), so nothing swirls.
+      const tx = dx * s.z + mouse.vx * follow;
+      const ty = dy * s.z + mouse.vy * follow;
       s.vx += (tx - s.vx) * k;
       s.vy += (ty - s.vy) * k;
 
