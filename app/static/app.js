@@ -1,18 +1,25 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const limits = { max_files: 3, max_file_mb: 10, max_pages_per_file: 200, max_question_chars: 500 };
+const limits = {
+  max_files: 3, max_file_mb: 10, max_pages_per_file: 200,
+  max_question_chars: 500, max_chunks_per_session: 1200,
+};
 const ENERGY = { idle: 1, drag: 2, thinking: 2.4, indexing: 3 };
+const Lib = window.LocalLibrary;
 
 const FILE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M14 3v5h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>';
 const X_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
 
 const state = {
-  files: [],        // [{ file, status: "indexing" | "ready" | "error" }]
-  ready: false,     // server has an index for the current files
+  files: [],        // chips: [{ name, size?, pages?, status: "indexing" | "ready" | "error" }]
+  library: null,    // documents saved in this browser (see storage.js)
+  synced: false,    // the server's in-memory session matches `library`
+  ready: false,     // there are documents to ask about
   indexing: false,
   thinking: false,
-  uploadSeq: 0,     // ignore stale upload responses
+  seq: 0,           // ignore stale responses
+  chat: [],         // [{ q, a, sources }] saved in localStorage
 };
 
 // Daily question allowance (server is the source of truth).
@@ -38,8 +45,13 @@ async function api(path, options = {}) {
   return body;
 }
 
+const postJson = (path, data) => api(path, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+});
+
 const fmtSize = (b) => (b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1048576).toFixed(1)} MB`);
 const isPdf = (f) => /\.pdf$/i.test(f.name) || f.type === "application/pdf";
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function setHint(text, kind = "") {
   const el = $("hint");
@@ -63,6 +75,13 @@ function defaultHint() {
   return `Up to ${limits.max_files} PDFs · ${limits.max_file_mb} MB each`;
 }
 
+function readyHint(prefix = "Ready") {
+  const lib = state.library;
+  if (!lib) return defaultHint();
+  const pages = lib.files.reduce((sum, f) => sum + (f.pages || 0), 0);
+  return `${prefix} · ${pages} pages · ${lib.chunks.length} passages · saved in this browser`;
+}
+
 function updateEnergy() {
   const busy = state.indexing || state.thinking;
   document.body.classList.toggle("busy", busy);
@@ -80,7 +99,7 @@ function updateComposer() {
     ? `You've used today's ${usage.limit} questions. See you tomorrow!`
     : state.ready ? "Ask anything about your documents…"
     : state.indexing ? "Reading your documents…" : "Attach PDFs with + to begin…";
-  $("send").disabled = !state.ready || state.thinking || !q.value.trim() || over || out;
+  $("send").disabled = !state.ready || state.indexing || state.thinking || !q.value.trim() || over || out;
   $("new-session").hidden = !state.ready && !document.body.classList.contains("chatting");
 }
 
@@ -88,6 +107,13 @@ function autosize() {
   const q = $("question");
   q.style.height = "auto";
   q.style.height = `${Math.min(q.scrollHeight, 160)}px`;
+}
+
+function setBusy(indexing) {
+  state.indexing = indexing;
+  renderChips();
+  updateComposer();
+  updateEnergy();
 }
 
 // ---------- live usage counter ----------
@@ -105,7 +131,7 @@ function renderUsage(next, bump = false) {
   $("usage-limit").textContent = usage.limit;
   $("usage-left").textContent = usage.remaining === 0
     ? "Daily limit reached"
-    : `${usage.remaining} question${usage.remaining === 1 ? "" : "s"} left today`;
+    : `${plural(usage.remaining, "question")} left today`;
   const frac = Math.min(1, usage.used / Math.max(1, usage.limit));
   $("ring-fill").style.strokeDashoffset = String(RING_LENGTH * (1 - frac));
   $("usage-panel").className = `panel usage ${level}`;
@@ -140,111 +166,155 @@ async function fetchUsage() {
 function renderChips() {
   const list = $("chips");
   list.replaceChildren();
-  state.files.forEach((item, i) => {
+  state.files.forEach((item) => {
     const li = document.createElement("li");
     li.className = `chip ${item.status}`;
     li.insertAdjacentHTML("afterbegin", FILE_ICON);
 
     const name = document.createElement("span");
     name.className = "name";
-    name.textContent = item.file.name;
-    name.title = item.file.name;
+    name.textContent = item.name;
+    name.title = item.name;
 
     const stateEl = document.createElement("span");
     stateEl.className = "state";
     if (item.status === "indexing") {
       const spin = document.createElement("span");
       spin.className = "spin";
-      spin.setAttribute("aria-label", "Indexing");
+      spin.setAttribute("aria-label", "Working");
       stateEl.append(spin);
     } else if (item.status === "error") {
       stateEl.textContent = "failed";
     } else {
-      stateEl.textContent = item.pages ? `${item.pages} p.` : fmtSize(item.file.size);
+      stateEl.textContent = item.pages ? `${item.pages} p.` : item.size ? fmtSize(item.size) : "";
     }
 
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "x";
-    rm.setAttribute("aria-label", `Remove ${item.file.name}`);
+    rm.setAttribute("aria-label", `Remove ${item.name}`);
     rm.insertAdjacentHTML("afterbegin", X_ICON);
     rm.disabled = state.indexing;
-    rm.addEventListener("click", () => removeFile(i));
+    rm.addEventListener("click", () => removeFile(item.name));
 
     li.append(name, stateEl, rm);
     list.append(li);
   });
 }
 
+function chipsFromLibrary() {
+  state.files = state.library
+    ? state.library.files.map((f) => ({ name: f.name, pages: f.pages, status: "ready" }))
+    : [];
+}
+
 function addFiles(fileList) {
+  if (state.indexing) { setHint("Please wait, still working on your documents…", "work"); return; }
   clearNotice();
   const problems = [];
+  const fresh = [];
+  const existing = new Set(state.library ? state.library.files.map((f) => f.name) : []);
   for (const f of fileList) {
     if (!isPdf(f)) { problems.push(`${f.name} is not a PDF`); continue; }
     if (f.size > limits.max_file_mb * 1048576) { problems.push(`${f.name} is over ${limits.max_file_mb} MB`); continue; }
-    if (state.files.some((x) => x.file.name === f.name && x.file.size === f.size)) continue;
-    if (state.files.length >= limits.max_files) { problems.push(`max ${limits.max_files} files`); break; }
-    state.files.push({ file: f, status: "indexing" });
+    if (fresh.some((x) => x.name === f.name)) continue;
+    const total = new Set([...existing, ...fresh.map((x) => x.name), f.name]).size;
+    if (total > limits.max_files) { problems.push(`max ${limits.max_files} files — remove one first`); break; }
+    fresh.push(f);
   }
   if (problems.length) setHint(problems.join(" · "), "error");
-  if (state.files.length) indexFiles(Boolean(problems.length));
-  else { renderChips(); updateComposer(); }
+  if (fresh.length) uploadFiles(fresh, Boolean(problems.length));
 }
 
-function removeFile(index) {
-  clearNotice();
-  state.files.splice(index, 1);
-  if (state.files.length) {
-    indexFiles();
-  } else {
-    state.uploadSeq++;
-    state.ready = false;
-    api("/api/session", { method: "DELETE" }).catch(() => {});
-    renderChips();
-    setHint(defaultHint());
-    updateComposer();
-  }
-}
-
-async function indexFiles(keepHint = false) {
-  const seq = ++state.uploadSeq;
-  state.files.forEach((f) => { f.status = "indexing"; });
-  state.ready = false;
-  state.indexing = true;
-  renderChips();
-  updateComposer();
-  updateEnergy();
-  if (!keepHint) {
-    const n = state.files.length;
-    setHint(`Reading ${n} document${n > 1 ? "s" : ""}…`, "work");
-  }
+// Upload new PDFs, merge them with the documents saved in this browser, and
+// make sure the server holds the full set.
+async function uploadFiles(files, keepHint = false) {
+  const seq = ++state.seq;
+  const names = new Set(files.map((f) => f.name));
+  state.files = state.files.filter((x) => !names.has(x.name));
+  files.forEach((f) => state.files.push({ name: f.name, size: f.size, status: "indexing" }));
+  setBusy(true);
+  if (!keepHint) setHint(`Reading ${plural(files.length, "document")}…`, "work");
 
   const form = new FormData();
-  state.files.forEach(({ file }) => form.append("files", file, file.name));
+  files.forEach((f) => form.append("files", f, f.name));
 
   try {
     const res = await api("/api/upload", { method: "POST", body: form });
-    if (seq !== state.uploadSeq) return;
-    state.files.forEach((item, i) => {
-      item.status = "ready";
-      item.pages = res.files[i] && res.files[i].pages;
-    });
+    if (seq !== state.seq) return;
+    const incoming = Lib.fromUpload(res);
+    const merged = Lib.merge(state.library, incoming);
+
+    if (merged.chunks.length > limits.max_chunks_per_session) {
+      // Too much text in total: keep the old set and put it back on the server.
+      throw Object.assign(new Error("Too much text in total. Remove a document before adding this one."), { resync: true });
+    }
+
+    const needsResync = merged !== incoming; // the upload replaced the server session with only the new files
+    state.library = merged;
+    state.synced = !needsResync;
+    if (needsResync) await syncSession(seq);
+    if (seq !== state.seq) return;
+
+    chipsFromLibrary();
     state.ready = true;
-    const pages = res.files.reduce((sum, f) => sum + f.pages, 0);
-    setHint(`Ready · ${pages} pages · ${res.total_chunks} passages indexed`, "ok");
+    const saved = await Lib.save(merged);
+    setHint(saved ? readyHint() : readyHint("Ready").replace(" · saved in this browser", ""), "ok");
     $("question").focus();
   } catch (err) {
-    if (seq !== state.uploadSeq) return;
-    state.files.forEach((f) => { f.status = "error"; });
+    if (seq !== state.seq) return;
+    state.files = state.files.filter((x) => !names.has(x.name));
+    chipsFromLibrary();
     setHint(err.message, "error");
+    if (err.resync && state.library) { state.synced = false; syncSession(seq).catch(() => {}); }
   } finally {
-    if (seq === state.uploadSeq) {
-      state.indexing = false;
-      renderChips();
-      updateComposer();
-      updateEnergy();
-    }
+    if (seq === state.seq) setBusy(false);
   }
+}
+
+// Send the documents saved in this browser back to the server (after it slept,
+// after a refresh, or after removing one). No re-reading or re-embedding needed.
+async function syncSession(seq = state.seq) {
+  if (!state.library) return;
+  await postJson("/api/restore", Lib.toRestorePayload(state.library));
+  if (seq === state.seq) state.synced = true;
+}
+
+async function removeFile(name) {
+  if (state.indexing) return;
+  clearNotice();
+  const seq = ++state.seq;
+  if (!state.library || state.library.files.length <= 1) {
+    await clearDocuments();
+    return;
+  }
+  state.library = Lib.without(state.library, name);
+  state.synced = false;
+  chipsFromLibrary();
+  setBusy(true);
+  setHint("Updating your documents…", "work");
+  try {
+    await Lib.save(state.library);
+    await syncSession(seq);
+    if (seq === state.seq) setHint(readyHint(), "ok");
+  } catch (err) {
+    if (seq === state.seq) setHint(err.message, "error");
+  } finally {
+    if (seq === state.seq) setBusy(false);
+  }
+}
+
+async function clearDocuments() {
+  state.seq++;
+  state.library = null;
+  state.synced = false;
+  state.ready = false;
+  state.files = [];
+  await Lib.clear();
+  api("/api/session", { method: "DELETE" }).catch(() => {});
+  renderChips();
+  setHint(defaultHint());
+  updateComposer();
 }
 
 // ---------- conversation ----------
@@ -285,6 +355,29 @@ function renderSources(container, sources) {
   container.append(row, snippet);
 }
 
+function addExchange(question, answer = null, sources = null) {
+  document.body.classList.add("chatting");
+  const qEl = document.createElement("div");
+  qEl.className = "q";
+  qEl.textContent = question;
+  const aEl = document.createElement("div");
+  if (answer === null) {
+    aEl.className = "a thinking";
+    aEl.textContent = "Searching your documents…";
+  } else {
+    aEl.className = "a";
+    aEl.textContent = answer;
+    renderSources(aEl, sources);
+  }
+  $("thread").append(qEl, aEl);
+  scrollThread();
+  return aEl;
+}
+
+async function askServer(question) {
+  return postJson("/api/ask", { question });
+}
+
 async function ask(event) {
   event.preventDefault();
   const q = $("question");
@@ -304,18 +397,7 @@ async function ask(event) {
 
   // Count it right away so the counter feels live; the server's number wins afterwards.
   renderUsage({ used: usage.used + 1, remaining: Math.max(0, usage.remaining - 1) }, true);
-
-  document.body.classList.add("chatting");
-  const thread = $("thread");
-  const qEl = document.createElement("div");
-  qEl.className = "q";
-  qEl.textContent = question;
-  const aEl = document.createElement("div");
-  aEl.className = "a thinking";
-  aEl.textContent = "Searching your documents…";
-  thread.append(qEl, aEl);
-  scrollThread();
-
+  const aEl = addExchange(question);
   q.value = "";
   autosize();
   state.thinking = true;
@@ -323,24 +405,32 @@ async function ask(event) {
   updateEnergy();
 
   try {
-    const res = await api("/api/ask", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question }),
-    });
+    if (!state.synced) await syncSession();
+    let res;
+    try {
+      res = await askServer(question);
+    } catch (err) {
+      // The server forgot our documents (it slept or restarted): resend them and retry once.
+      if (err.status !== 404 || !state.library) throw err;
+      aEl.textContent = "Reconnecting your saved documents…";
+      state.synced = false;
+      await syncSession();
+      aEl.textContent = "Searching your documents…";
+      res = await askServer(question);
+    }
     aEl.className = "a";
     aEl.textContent = res.answer;
     renderSources(aEl, res.sources);
     renderUsage(res.usage);
+    state.chat.push({ q: question, a: res.answer, sources: res.sources });
+    Lib.saveChat(state.chat);
   } catch (err) {
     aEl.className = "a error";
     aEl.textContent = err.message;
     fetchUsage(); // failed questions are refunded by the server
-    if (err.status === 404) {
-      state.ready = false;
-      state.files.forEach((f) => { f.status = "error"; });
-      renderChips();
-      setHint("Session expired. Re-attach your PDFs.", "error");
+    if (err.status === 404 || err.status === 409) {
+      setHint(err.status === 409 ? err.message : "Your documents expired. Attach them again.", "error");
+      if (err.status === 409) await clearDocuments();
     }
   } finally {
     state.thinking = false;
@@ -352,16 +442,43 @@ async function ask(event) {
 }
 
 async function newSession() {
-  state.uploadSeq++;
-  try { await api("/api/session", { method: "DELETE" }); } catch { /* ignore */ }
-  Object.assign(state, { files: [], ready: false, indexing: false, thinking: false });
+  await clearDocuments();
+  state.chat = [];
+  Lib.clearChat();
+  state.thinking = false;
   $("thread").replaceChildren();
   clearNotice();
   document.body.classList.remove("chatting");
-  renderChips();
-  setHint(defaultHint());
   updateComposer();
   updateEnergy();
+}
+
+// ---------- restore what this browser saved ----------
+
+async function restoreFromBrowser() {
+  state.chat = Lib.loadChat();
+  state.chat.forEach((m) => addExchange(m.q, m.a, m.sources));
+
+  const lib = await Lib.load();
+  if (!lib) return;
+  const seq = ++state.seq;
+  state.library = lib;
+  state.ready = true;
+  chipsFromLibrary();
+  updateComposer();
+  setHint(readyHint(`Restored ${plural(lib.files.length, "document")}`), "ok");
+
+  try {
+    const s = await api("/api/session");
+    const same = s.active && s.files.length === lib.files.length && lib.files.every((f) => s.files.includes(f.name));
+    if (same) { state.synced = true; return; }
+    setBusy(true);
+    await syncSession(seq);
+  } catch {
+    // Not fatal: we'll try again when the user asks a question.
+  } finally {
+    if (seq === state.seq) setBusy(false);
+  }
 }
 
 // ---------- drag & drop anywhere ----------
@@ -417,6 +534,7 @@ async function init() {
   });
   setupDragAndDrop();
   updateComposer();
+  await restoreFromBrowser();
   $("question").focus();
 }
 

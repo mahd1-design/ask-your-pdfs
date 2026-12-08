@@ -1,11 +1,14 @@
 """FastAPI entry point: upload 1-3 PDFs, then ask questions about them."""
 
+import base64
+import binascii
 import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
+import numpy as np
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
@@ -17,7 +20,7 @@ from slowapi.util import get_remote_address
 
 from app.clients import CloudflareEmbedder, OpenRouterLLM, UpstreamError
 from app.config import Settings, get_settings
-from app.pdf import PDFError, chunk_pages, extract_pages, safe_filename
+from app.pdf import Chunk, PDFError, chunk_pages, extract_pages, safe_filename
 from app.rag import build_messages, retrieve
 from app.store import DailyBudget, Session, SessionStore, UserQuota
 
@@ -31,7 +34,15 @@ logger = logging.getLogger("app")
 STATIC_DIR = Path(__file__).parent / "static"
 SESSION_COOKIE = "rag_session"
 
-limiter = Limiter(key_func=get_remote_address, storage_uri=settings.rate_limit_storage_uri)
+def client_ip(request: Request) -> str:
+    """The visitor's IP: from Cloudflare's header when trusted, else the socket peer."""
+    if get_settings().trust_cf_connecting_ip:
+        if cf_ip := request.headers.get("cf-connecting-ip"):
+            return cf_ip.strip()
+    return get_remote_address(request)
+
+
+limiter = Limiter(key_func=client_ip, storage_uri=settings.rate_limit_storage_uri)
 
 
 # ---------- Lifespan & dependencies ----------
@@ -99,15 +110,17 @@ async def guard_and_log(request: Request, call_next):
     start = time.perf_counter()
 
     # Reject oversized bodies before they are read into memory.
-    if request.method == "POST" and request.url.path == "/api/upload":
+    body_limits = {
+        "/api/upload": (settings.max_request_bytes, f"Upload too large. Max {settings.max_file_mb:g} MB per file."),
+        "/api/restore": (settings.max_restore_bytes, "Saved documents are too large to restore."),
+    }
+    if request.method == "POST" and request.url.path in body_limits:
+        max_bytes, message = body_limits[request.url.path]
         length = request.headers.get("content-length")
         if length is None:
             return JSONResponse({"detail": "Content-Length required."}, status_code=411)
-        if not length.isdigit() or int(length) > settings.max_request_bytes:
-            return JSONResponse(
-                {"detail": f"Upload too large. Max {settings.max_file_mb:g} MB per file."},
-                status_code=413,
-            )
+        if not length.isdigit() or int(length) > max_bytes:
+            return JSONResponse({"detail": message}, status_code=413)
 
     response = await call_next(request)
     for name, value in SECURITY_HEADERS.items():
@@ -147,12 +160,37 @@ async def upstream_failed(request: Request, exc: UpstreamError):
 
 
 class FileInfo(BaseModel):
-    name: str
-    pages: int
-    chunks: int
+    name: str = Field(min_length=1, max_length=100)
+    pages: int = Field(ge=0, le=10_000)
+    chunks: int = Field(ge=0, le=100_000)
+
+
+class ChunkModel(BaseModel):
+    source: str = Field(min_length=1, max_length=100)
+    page: int = Field(ge=1, le=10_000)
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class IndexPayload(BaseModel):
+    """A session's searchable index, sent to the browser to keep in IndexedDB."""
+
+    dim: int = Field(ge=1, le=4096)
+    vectors_b64: str  # little-endian float32, row-major (len(chunks) x dim)
+    chunks: list[ChunkModel]
 
 
 class UploadResponse(BaseModel):
+    files: list[FileInfo]
+    total_chunks: int
+    index: IndexPayload
+
+
+class RestoreRequest(BaseModel):
+    files: list[FileInfo] = Field(min_length=1)
+    index: IndexPayload
+
+
+class RestoreResponse(BaseModel):
     files: list[FileInfo]
     total_chunks: int
 
@@ -201,13 +239,14 @@ async def public_config(s: Settings = Depends(get_settings)) -> dict:
         "max_file_mb": s.max_file_mb,
         "max_pages_per_file": s.max_pages_per_file,
         "max_question_chars": s.max_question_chars,
+        "max_chunks_per_session": s.max_chunks_per_session,
     }
 
 
 @app.get("/api/usage", response_model=Usage)
 async def usage(request: Request, quota: UserQuota = Depends(get_quota)) -> Usage:
     """How many questions this user has asked today (drives the live counter)."""
-    return Usage(**quota.snapshot(get_remote_address(request)))
+    return Usage(**quota.snapshot(client_ip(request)))
 
 
 @app.post("/api/upload", response_model=UploadResponse)
@@ -245,13 +284,68 @@ async def upload(
 
     vectors = await embedder.embed([c.text for c in chunks])
 
+    logger.info("Indexed %d files / %d chunks", len(infos), len(chunks))
+    index = IndexPayload(
+        dim=int(vectors.shape[1]),
+        vectors_b64=base64.b64encode(vectors.astype("<f4").tobytes()).decode("ascii"),
+        chunks=[ChunkModel(source=c.source, page=c.page, text=c.text) for c in chunks],
+    )
+    body = UploadResponse(files=infos, total_chunks=len(chunks), index=index)
+    return _start_session(request, store, s, infos, chunks, vectors, body.model_dump())
+
+
+@app.post("/api/restore", response_model=RestoreResponse)
+@limiter.limit(lambda: get_settings().rate_limit_restore)
+async def restore(
+    request: Request,
+    payload: RestoreRequest,
+    store: SessionStore = Depends(get_store),
+    s: Settings = Depends(get_settings),
+):
+    """Recreate a session from an index the browser saved earlier (no re-embedding)."""
+    idx = payload.index
+    if len(payload.files) > s.max_files:
+        raise HTTPException(400, f"At most {s.max_files} documents.")
+    if not idx.chunks:
+        raise HTTPException(422, "Saved index is empty.")
+    if len(idx.chunks) > s.max_chunks_per_session:
+        raise HTTPException(413, "These documents contain too much text. Try fewer or shorter PDFs.")
+
+    names = {safe_filename(f.name) for f in payload.files}
+    if any(safe_filename(c.source) not in names for c in idx.chunks):
+        raise HTTPException(422, "Saved index does not match its file list.")
+
+    try:
+        raw = base64.b64decode(idx.vectors_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(422, "Saved index is corrupted.") from exc
+    if len(raw) != len(idx.chunks) * idx.dim * 4:
+        raise HTTPException(422, "Saved index is corrupted.")
+    vectors = np.frombuffer(raw, dtype="<f4").reshape(len(idx.chunks), idx.dim).astype(np.float32)
+    if not np.isfinite(vectors).all():
+        raise HTTPException(422, "Saved index is corrupted.")
+    vectors /= np.clip(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12, None)
+
+    infos = [FileInfo(name=safe_filename(f.name), pages=f.pages, chunks=f.chunks) for f in payload.files]
+    chunks = [Chunk(source=safe_filename(c.source), page=c.page, text=c.text) for c in idx.chunks]
+    logger.info("Restored %d files / %d chunks from browser storage", len(infos), len(chunks))
+    body = RestoreResponse(files=infos, total_chunks=len(chunks))
+    return _start_session(request, store, s, infos, chunks, vectors, body.model_dump())
+
+
+@app.get("/api/session")
+async def session_status(request: Request, store: SessionStore = Depends(get_store)) -> dict:
+    """Whether this browser's server-side session is still alive (it is lost when the server sleeps)."""
+    sid = request.cookies.get(SESSION_COOKIE)
+    session = store.get(sid) if sid else None
+    return {"active": session is not None, "files": [f["name"] for f in session.files] if session else []}
+
+
+def _start_session(request, store, s, infos, chunks, vectors, body: dict) -> JSONResponse:
     if old := request.cookies.get(SESSION_COOKIE):
         store.delete(old)
     sid = store.create(Session(files=[i.model_dump() for i in infos], chunks=chunks, vectors=vectors))
-
-    logger.info("Indexed %d files / %d chunks", len(infos), len(chunks))
-    body = UploadResponse(files=infos, total_chunks=len(chunks))
-    response = JSONResponse(body.model_dump())
+    response = JSONResponse(body)
     response.set_cookie(
         SESSION_COOKIE,
         sid,
@@ -288,7 +382,7 @@ async def ask(
             404, f"No documents found. Upload PDFs first (they expire after {s.session_ttl_minutes} min)."
         )
 
-    user = get_remote_address(request)
+    user = client_ip(request)
     if not quota.consume(user):
         raise HTTPException(
             429, f"You've used all {quota.limit} questions for today. The counter resets at midnight UTC."
@@ -299,6 +393,11 @@ async def ask(
 
     try:
         query_vec = (await embedder.embed([question]))[0]
+        if query_vec.shape[0] != session.vectors.shape[1]:
+            # A restored index made with a different embedding model.
+            quota.refund(user)
+            budget.refund()
+            raise HTTPException(409, "Your saved documents are out of date. Please upload them again.")
         hits = retrieve(session, query_vec, s.top_k)
         answer = await llm.complete(build_messages(question, hits))
     except UpstreamError:

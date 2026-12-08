@@ -56,6 +56,7 @@ All settings come from environment variables (see `.env.example` and `app/config
 | `RATE_LIMIT_UPLOAD` | `5/hour` | Per IP |
 | `RATE_LIMIT_ASK` | `10/minute` | Per-IP burst limit |
 | `DAILY_QUESTIONS_PER_USER` | `50` | Per IP per UTC day, shown as a live counter in the UI |
+| `TRUST_CF_CONNECTING_IP` | `false` | Set `true` on Cloudflare so limits use the visitor's real IP |
 | `DAILY_QUESTION_BUDGET` | `1000` | Global cap across all users, so tokens can't be drained |
 
 ## Security & production practices
@@ -63,7 +64,7 @@ All settings come from environment variables (see `.env.example` and `app/config
 - **No secrets in code.** Keys are read from env vars, and `.env` is git- and docker-ignored.
 - **Token protection.** Per-IP rate limits (slowapi), a global daily LLM budget, `max_tokens` on every completion, and a cap on question length and chunks per session.
 - **Upload hardening.** The `Content-Length` check rejects oversized requests before the body is read. Each file also goes through a per-file byte limit, a `%PDF-` magic-byte check, page limits, a rejection of encrypted PDFs, and filename sanitising.
-- **Privacy.** Documents live only in RAM, never on disk. Sessions expire after 60 minutes or when the user clicks "Start over".
+- **Privacy & persistence.** The server keeps documents only in RAM, never on disk, and sessions expire after 60 minutes. The browser saves the finished index (passages + embeddings) in **IndexedDB** and the chat in `localStorage`. If the server restarts or sleeps (e.g. Cloudflare Containers), the browser re-sends the index to `POST /api/restore`, which validates it (sizes, file names, vector length, finite values) and rebuilds the session without re-embedding. Saved data expires after 30 days, and "New session" deletes it. The daily question counter stays server-side, so clearing storage cannot reset it.
 - **Web security.** A strict CSP (no inline scripts), HSTS, `X-Frame-Options`, `nosniff`, and session cookies set to HttpOnly + Secure + SameSite=Strict. The UI renders answers with `textContent`, so there is no XSS through model output.
 - **Prompt-injection mitigation.** Document text is passed in a delimited block, and the model is told to ignore instructions inside it.
 - **Operations.** Non-root Docker user, `/healthz` health check, structured request logs, and upstream errors logged server-side but never leaked to users. OpenAPI docs are disabled in production.

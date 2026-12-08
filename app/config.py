@@ -40,9 +40,14 @@ class Settings(BaseSettings):
     # --- Abuse protection (protects your API tokens) ---
     rate_limit_upload: str = "5/hour"
     rate_limit_ask: str = "10/minute"  # burst protection per IP
+    rate_limit_restore: str = "30/hour"  # re-sending documents saved in the browser
     daily_questions_per_user: int = 50  # per IP per UTC day, shown live in the UI
     daily_question_budget: int = 1000  # global cap across ALL users
     rate_limit_storage_uri: str = "memory://"  # e.g. redis://... when scaling out
+    # Behind Cloudflare (Containers/proxy) the real visitor IP is in CF-Connecting-IP.
+    # Only enable when the app is reachable exclusively through Cloudflare, or the
+    # header could be spoofed to dodge rate limits.
+    trust_cf_connecting_ip: bool = False
 
     # --- Sessions ---
     session_ttl_minutes: int = 60
@@ -61,6 +66,11 @@ class Settings(BaseSettings):
     def max_request_bytes(self) -> int:
         # all files + 1 MB multipart overhead
         return self.max_files * self.max_file_bytes + 1024 * 1024
+
+    @property
+    def max_restore_bytes(self) -> int:
+        # per chunk: 1024-dim float32 vector as base64 (~5.5 KB) + text/JSON (~6 KB)
+        return self.max_chunks_per_session * 12_000
 
     @property
     def is_production(self) -> bool:

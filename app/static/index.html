@@ -5,9 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#000000">
   <title>Ask Your PDFs</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4">
-  <script src="/static/space.js?v=4" defer></script>
-  <script src="/static/app.js?v=4" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=5">
+  <script src="/static/space.js?v=5" defer></script>
+  <script src="/static/storage.js?v=5" defer></script>
+  <script src="/static/app.js?v=5" defer></script>
 </head>
 <body>
   <canvas id="space" aria-hidden="true"></canvas>
@@ -64,7 +65,7 @@
         <li><strong>Check the source.</strong> Click a page pill under an answer to read the exact passage.</li>
         <li><strong>Any language.</strong> The answer follows the language of your question.</li>
         <li><strong>Text PDFs only.</strong> Scanned or image-only PDFs have no text to read.</li>
-        <li><strong>Private by design.</strong> Files live in memory for 60 minutes, then disappear.</li>
+        <li><strong>Saved on your device.</strong> Your documents and chat stay in this browser so you can come back later. <em>New session</em> deletes them.</li>
       </ul>
       <p class="limits" id="limits-note">Up to 3 PDFs · 10 MB · 200 pages each</p>
     </section>
@@ -97,6 +98,6 @@
     </form>
   </main>
 
-  <footer class="foot" id="foot">Documents stay in memory for 60 minutes, never on disk · Rate limited</footer>
+  <footer class="foot" id="foot">Documents are saved in your browser · the server only holds them in memory while you're active · Rate limited</footer>
 </body>
 </html>
